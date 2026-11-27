@@ -2,11 +2,11 @@
 //
 // 宿主与插件**共用**本包：插件侧调用 Serve 把自己注册为插件服务端；宿主侧调用
 // NewClient 拉起插件进程并得到可调用的客户端。协议 wire 类型定义在
-// github.com/plumebot/plugin-sdk/entity（单一事实来源，见架构 §8.6），本包只做
+// 本包 plugin_request.go / plugin_result.go / session.go（单一事实来源，见架构 §8.6），这里只做
 // go-plugin net/rpc 的接口映射 shim（net/rpc 无接口生成工具，方法签名为
 // (args, *reply) error 且无 ctx，需手写翻译层——方案甲）。
 //
-// 第三方插件只需依赖本 module（entity + plugin），无需 import 宿主 internal 包；
+// 第三方插件只需依赖本 module（github.com/plumebot/plumebot-sdk/plugin），无需 import 宿主 internal 包；
 // 宿主在其 internal/domain/entity 以类型别名复用协议类型，gob 类型名保持一致。
 package plugin
 

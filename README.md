@@ -132,13 +132,24 @@ if err := plugin.ValidatePluginResult(res); err != nil {
 
 ```go
 type PluginRequest struct {
-	Proto     int      // 协议版本，当前为 1
-	Command   string   // 命中的命令名（不含 /）
-	Args      []string // 命令参数
+	Proto     int      // 协议版本：ProtoV1=1 / ProtoV2=2
+	Command   string   // 命中的命令名（不含 /）；定时回调时为空
+	Args      []string // 命令参数；定时回调时为空
 	Session   Session  // 会话身份：GroupID 空 = 私聊
 	MessageID string   // 触发消息 ID，供引用回复
+
+	// v2
+	Trigger    TriggerKind // "" / "command" = 用户命令；"schedule" = 定时回调
+	ScheduleID string      // Trigger=="schedule" 时为到期计划 ID
 }
 ```
+
+**协议版本与能力降级**：宿主在 `Proto` 中填写自身支持的版本。插件应据此降级——`Proto < ProtoV2` 时**不得**返回 at 段或 `Schedules`（旧宿主会判为非法指令集）。
+
+| 版本 | 能力 |
+| --- | --- |
+| `ProtoV1` | text / image / face 段、`Reply.At`（单人）、`GroupAction` |
+| `ProtoV2` | 新增 at 段（多人 @ 混排）、`Schedules`（定时计划）、`Trigger` / `ScheduleID`（定时回调） |
 
 ### 3.2 `Session` —— 会话身份
 
@@ -158,12 +169,13 @@ type Session struct {
 
 ```go
 type PluginResult struct {
-	Reply   *Reply        // 单条回复（多段混排）
-	Actions []GroupAction // 附加动作（群管理等）
+	Reply     *Reply        // 单条回复（多段混排）
+	Actions   []GroupAction // 附加动作（群管理等）
+	Schedules []ScheduleOp  // v2：定时计划（创建/取消）
 }
 ```
 
-可以两者都返回，也可以都不返回（空 `PluginResult{}` = 不回复也不动作）。
+可以都返回，也可以都不返回（空 `PluginResult{}` = 不回复也不动作）。
 
 ### 3.4 `Reply` —— 一条回复
 
@@ -181,10 +193,11 @@ type Reply struct {
 
 ```go
 type Segment struct {
-	Kind  SegmentKind // text | image | face
-	Text  string      // Kind==text 时的文本
-	Image *ImageRef   // Kind==image 时必填
-	Face  int         // Kind==face 时的 QQ 表情 id
+	Kind   SegmentKind // text | image | face | at
+	Text   string      // Kind==text 时的文本
+	Image  *ImageRef   // Kind==image 时必填
+	Face   int         // Kind==face 时的 QQ 表情 id
+	Target string      // v2：Kind==at 时被 @ 的 QQ（5-12 位纯数字）
 }
 ```
 
@@ -193,6 +206,7 @@ type Segment struct {
 | `SegmentKindText` | 纯文本 | `Text` |
 | `SegmentKindImage` | 图片 | `Image`（指向 `*ImageRef`） |
 | `SegmentKindFace` | QQ 表情 | `Face`（表情 id） |
+| `SegmentKindAt`（v2） | @ 某人，可多个、可与文本混排 | `Target`（QQ 号；不支持 @全体，私聊中宿主降级为文本） |
 
 ### 3.6 `ImageRef` —— 图片来源
 
@@ -229,6 +243,38 @@ type GroupAction struct {
 | `GroupOpKick` | 踢出 | — |
 | `GroupOpSetCard` | 改群名片 | `Card`（新名片内容） |
 
+### 3.8 `ScheduleOp` —— 定时计划（v2）
+
+插件只**声明**计划，宿主负责持久化与到点执行：
+
+```go
+type ScheduleOp struct {
+	Op     ScheduleOpKind // create | cancel
+	ID     string         // 插件内唯一，≤64 字符，仅 [A-Za-z0-9_:.-]；create 同 ID 覆盖
+	FireAt int64          // create 必填：触发时间（Unix 秒）
+}
+```
+
+- 计划归属「插件名 + ID」命名空间；**目标会话由宿主绑定为创建时请求的 Session**，插件不能指定其他群。
+- 到期时宿主以 `Trigger=schedule`、`ScheduleID=ID`、`Session=创建时会话` 回调插件 `Execute`，并把返回的 `Reply` 发往该会话。
+- 一次性：触发后宿主删除。时间窗口、数量上限、错过补发等业务规则由宿主决定。
+
+```go
+func (p *myPlugin) Execute(_ context.Context, req plugin.PluginRequest) (plugin.PluginResult, error) {
+	if req.IsSchedule() {
+		return remind(req.ScheduleID), nil // 到点回调
+	}
+	if req.Proto >= plugin.ProtoV2 {
+		return plugin.PluginResult{
+			Reply:     &plugin.Reply{Segments: []plugin.Segment{{Kind: plugin.SegmentKindText, Text: "已预约"}}},
+			Schedules: []plugin.ScheduleOp{{Op: plugin.ScheduleOpCreate, ID: "remind:1", FireAt: time.Now().Add(time.Hour).Unix()}},
+		}, nil
+	}
+	// 旧宿主：降级为不提醒
+	...
+}
+```
+
 > Go 虽然有这些强类型常量，但允许把任意字符串强转成 `SegmentKind`/`GroupOp` 等。所以宿主**不要**只依赖类型系统，应调用 `ValidatePluginResult` 或自己做白名单校验（见第 4 节、第 6 节）。
 
 ---
@@ -250,7 +296,11 @@ if err := plugin.ValidatePluginResult(res); err != nil {
 - `image` 段必须带 `Image` 引用，且 `Source` 合法、`Value` 非空；
 - `face` 段的 `Face > 0`；
 - 群动作的 `Op` 合法、`Target` 非空；
-- `mute` 的 `Duration > 0`；`set_card` 的 `Card` 非空。
+- `mute` 的 `Duration > 0`；`set_card` 的 `Card` 非空；
+- （v2）`at` 段的 `Target` 为 5-12 位纯数字；
+- （v2）计划的 `Op` 合法、`ID` 非空且字符合法、`create` 的 `FireAt > 0`。
+
+宿主按协议版本兜底时使用 `ValidateForProto(res, proto)`：`proto < ProtoV2` 时额外拒绝 at 段与 `Schedules`。
 
 ---
 
@@ -415,6 +465,6 @@ func TestHelperProcess(t *testing.T) {
 ## 8. 约定与约束
 
 - **多回复**：`PluginResult.Reply` 是**单条回复**（多段混排）。宿主若需要发送多条独立消息，由宿主把多个 `Reply` 分别发送，或由宿主在 sender 层面扩展。
-- **协议版本**：`PluginRequest.Proto` 当前为 `1`，插件与宿主必须版本一致，否则兼容性由宿主处理。
-- **最小依赖**：第三方插件只需依赖本 module（`entity` + `plugin`），无需 `import` 宿主 internal 包。协议类型经 gob 序列化，类型名 = 包路径 + 类型名，因此**宿主与插件必须引用同一 module 路径**（宿主内 `replace` 到本地目录即可）。
+- **协议版本**：`PluginRequest.Proto` 当前为 `2`（`ProtoCurrent`）。新增字段均为追加，gob 按字段名编解码，新旧两端混跑时多出的字段被忽略；插件按 `Proto` 降级即可兼容旧宿主。
+- **最小依赖**：第三方插件只需依赖本 module（`plugin` 包），无需 `import` 宿主 internal 包。协议类型经 gob 序列化，类型名 = 包路径 + 类型名，因此**宿主与插件必须引用同一 module 路径**（宿主内 `replace` 到本地目录即可）。
 - **超时**：单次调用默认超时 `30s`（`csstats` 类插件需要真实 HTTP 查询 + LLM 点评）。宿主 B-019 的 per-plugin 超时策略后置。调用方传入的 ctx 更紧则优先。

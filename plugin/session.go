@@ -1,6 +1,6 @@
-// Package entity 是插件协议的 wire 类型（单一事实来源，见架构 §8.6）。
+// 本文件定义插件协议的会话身份 wire 类型（单一事实来源，见架构 §8.6）。
 //
-// 宿主与插件都引用本包：第三方插件只需依赖 plugin-sdk 即可独立编写，无需 import
+// 宿主与插件都引用本包：第三方插件只需依赖 plumebot-sdk 即可独立编写，无需 import
 // 宿主 internal 包。协议经 net/rpc + gob 序列化，类型名 = 本包路径 + 类型名，
 // 因此宿主与插件必须引用同一 module 路径（宿主内 replace 到本地目录即可）。
 package plugin
