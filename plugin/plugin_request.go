@@ -2,18 +2,21 @@ package plugin
 
 // 协议版本：宿主在 PluginRequest.Proto 中填写自身支持的版本，插件据此做能力降级。
 //   - v1：Reply（text/image/face）+ GroupAction；
-//   - v2：新增 at 段（SegmentKindAt）、PluginResult.Schedules、PluginRequest.Trigger/ScheduleID。
+//   - v2：新增 at 段（SegmentKindAt）、PluginResult.Schedules、PluginRequest.Trigger/ScheduleID；
+//   - v3：新增 markdown 段（SegmentKindMarkdown、MarkdownPayload、KeyboardPayload）。
 //
-// Proto < ProtoV2 时，插件不得返回 at 段或 Schedules（旧宿主会判为非法指令集）。
+// Proto < ProtoV2 时，插件不得返回 at 段或 Schedules；
+// Proto < ProtoV3 时，插件不得返回 markdown 段（旧宿主会判为非法指令集）。
 const (
 	ProtoV1      = 1
 	ProtoV2      = 2
-	ProtoCurrent = ProtoV2
+	ProtoV3      = 3
+	ProtoCurrent = ProtoV3
 )
 
 // PluginRequest 是宿主 → 插件的一次调用载荷（插件协议，见架构 §8.6）。
 type PluginRequest struct {
-	Proto     int      // 协议版本，见 ProtoV1/ProtoV2
+	Proto     int      // 协议版本，见 ProtoV1/ProtoV2/ProtoV3
 	Command   string   // 命中的命令名（不含 /）；Trigger==schedule 时为空
 	Args      []string // 命令参数；Trigger==schedule 时为空
 	Session   Session  // 会话身份：GroupID 空 = 私聊

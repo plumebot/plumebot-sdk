@@ -132,7 +132,7 @@ if err := plugin.ValidatePluginResult(res); err != nil {
 
 ```go
 type PluginRequest struct {
-	Proto     int      // 协议版本：ProtoV1=1 / ProtoV2=2
+	Proto     int      // 协议版本：ProtoV1=1 / ProtoV2=2 / ProtoV3=3
 	Command   string   // 命中的命令名（不含 /）；定时回调时为空
 	Args      []string // 命令参数；定时回调时为空
 	Session   Session  // 会话身份：GroupID 空 = 私聊
@@ -144,12 +144,13 @@ type PluginRequest struct {
 }
 ```
 
-**协议版本与能力降级**：宿主在 `Proto` 中填写自身支持的版本。插件应据此降级——`Proto < ProtoV2` 时**不得**返回 at 段或 `Schedules`（旧宿主会判为非法指令集）。
+**协议版本与能力降级**：宿主在 `Proto` 中填写自身支持的版本。插件应据此降级——`Proto < ProtoV2` 时**不得**返回 at 段或 `Schedules`，`Proto < ProtoV3` 时**不得**返回 markdown 段（旧宿主会判为非法指令集）。
 
 | 版本 | 能力 |
 | --- | --- |
 | `ProtoV1` | text / image / face 段、`Reply.At`（单人）、`GroupAction` |
 | `ProtoV2` | 新增 at 段（多人 @ 混排）、`Schedules`（定时计划）、`Trigger` / `ScheduleID`（定时回调） |
+| `ProtoV3` | 新增 markdown 段（原生/模板 Markdown + 降级纯文本 + 底部交互按钮 `KeyboardPayload`） |
 
 ### 3.2 `Session` —— 会话身份
 
@@ -193,11 +194,12 @@ type Reply struct {
 
 ```go
 type Segment struct {
-	Kind   SegmentKind // text | image | face | at
-	Text   string      // Kind==text 时的文本
-	Image  *ImageRef   // Kind==image 时必填
-	Face   int         // Kind==face 时的 QQ 表情 id
-	Target string      // v2：Kind==at 时被 @ 的 QQ（5-12 位纯数字）
+	Kind     SegmentKind      // text | image | face | at | markdown
+	Text     string           // Kind==text 时的文本
+	Image    *ImageRef        // Kind==image 时必填
+	Face     int              // Kind==face 时的 QQ 表情 id
+	Target   string           // v2：Kind==at 时被 @ 的 QQ（5-12 位纯数字）
+	Markdown *MarkdownPayload // v3：Kind==markdown 时必填
 }
 ```
 
@@ -207,6 +209,7 @@ type Segment struct {
 | `SegmentKindImage` | 图片 | `Image`（指向 `*ImageRef`） |
 | `SegmentKindFace` | QQ 表情 | `Face`（表情 id） |
 | `SegmentKindAt`（v2） | @ 某人，可多个、可与文本混排 | `Target`（QQ 号；不支持 @全体，私聊中宿主降级为文本） |
+| `SegmentKindMarkdown`（v3） | Markdown 富文本及可选底部交互按钮 | `Markdown`（指向 `*MarkdownPayload`） |
 
 ### 3.6 `ImageRef` —— 图片来源
 
@@ -277,6 +280,95 @@ func (p *myPlugin) Execute(_ context.Context, req plugin.PluginRequest) (plugin.
 
 > Go 虽然有这些强类型常量，但允许把任意字符串强转成 `SegmentKind`/`GroupOp` 等。所以宿主**不要**只依赖类型系统，应调用 `ValidatePluginResult` 或自己做白名单校验（见第 4 节、第 6 节）。
 
+### 3.9 `MarkdownPayload` 与 `KeyboardPayload` —— Markdown 与底部交互按钮（v3）
+
+```go
+type MarkdownPayload struct {
+	Content      string           // 原生 Markdown 正文（与 TemplateID 互斥二选一）
+	TemplateID   string           // 可选：QQ 官方模板 Markdown（custom_template_id），与 Content 互斥二选一
+	Params       []MarkdownParam  // 可选：模板参数，仅与 TemplateID 搭配使用
+	FallbackText string           // 可选：不支持 Markdown 渲染的平台（如 OneBot）降级纯文本；原生模式下留空由宿主回退到 Content
+	Keyboard     *KeyboardPayload // 可选：QQ Markdown 底部交互按钮（仅作用于该 Markdown 消息）
+}
+
+type MarkdownParam struct {
+	Key    string   // 参数键，非空
+	Values []string // 参数值列表，非空且元素均非空
+}
+
+type KeyboardPayload struct {
+	TemplateID string        // 可选：QQ 官方 keyboard.id，与 Rows 互斥二选一
+	Rows       []KeyboardRow // 可选：QQ 官方 keyboard.content.rows（1..5 行），与 TemplateID 互斥二选一
+}
+
+type KeyboardRow struct {
+	Buttons []KeyboardButton // 1..5 个按钮
+}
+
+type KeyboardButton struct {
+	ID           string              // 可选：按钮 ID
+	Label        string              // 必填：按钮展示文案（render_data.label）
+	VisitedLabel string              // 可选：点击后展示文案（留空由宿主回退为 Label）
+	Style        KeyboardButtonStyle // 0=KeyboardStyleGray / 1=KeyboardStyleBlue
+	Action       KeyboardAction      // 交互动作
+}
+
+type KeyboardAction struct {
+	Type          KeyboardActionType  // 0=KeyboardActionLink / 1=KeyboardActionCallback / 2=KeyboardActionCommand
+	Data          string              // 必填：跳转 URL / 回调数据 / 指令文本
+	Enter         bool                // 指令按钮点击后是否直接发送（否则填入输入框）
+	Reply         bool                // 指令按钮是否带引用回复
+	Permission    *KeyboardPermission // 可选：nil 时宿主默认按「所有人可操作（Type=2）」发送
+	UnsupportTips string              // 可选：客户端不支持时的提示文案
+}
+
+type KeyboardPermission struct {
+	Type           KeyboardPermissionType // 0=SpecifyUsers / 1=Managers / 2=All / 3=SpecifyRoles
+	SpecifyUserIDs []string               // Type=0 时必填
+	SpecifyRoleIDs []string               // Type=3 时必填
+}
+```
+
+带底部指令按钮的 Markdown 回复示例：
+
+```go
+func (p *myPlugin) Execute(_ context.Context, req plugin.PluginRequest) (plugin.PluginResult, error) {
+	if req.Proto >= plugin.ProtoV3 {
+		return plugin.PluginResult{
+			Reply: &plugin.Reply{
+				Segments: []plugin.Segment{{
+					Kind: plugin.SegmentKindMarkdown,
+					Markdown: &plugin.MarkdownPayload{
+						Content:      "# 今日状态\n- 在线：**正常**\n- 延迟：`23ms`",
+						FallbackText: "今日状态：在线正常，延迟 23ms",
+						Keyboard: &plugin.KeyboardPayload{
+							Rows: []plugin.KeyboardRow{{
+								Buttons: []plugin.KeyboardButton{{
+									ID:    "refresh",
+									Label: "刷新状态",
+									Style: plugin.KeyboardStyleBlue,
+									Action: plugin.KeyboardAction{
+										Type:  plugin.KeyboardActionCommand,
+										Data:  "/status",
+										Enter: true,
+									},
+								}},
+							}},
+						},
+					},
+				}},
+			},
+		}, nil
+	}
+	// 旧宿主：降级为纯文本
+	return plugin.PluginResult{
+		Reply: &plugin.Reply{
+			Segments: []plugin.Segment{{Kind: plugin.SegmentKindText, Text: "今日状态：在线正常，延迟 23ms"}},
+		},
+	}, nil
+}
+```
+
 ---
 
 ## 4. 校验插件返回的指令集
@@ -291,16 +383,19 @@ if err := plugin.ValidatePluginResult(res); err != nil {
 
 校验项包括：
 
-- 段类型必须是 `text` / `image` / `face` 之一；
+- 段类型必须是 `text` / `image` / `face` / `at` / `markdown` 之一；
 - `reply` 至少要有 1 段；
 - `image` 段必须带 `Image` 引用，且 `Source` 合法、`Value` 非空；
 - `face` 段的 `Face > 0`；
 - 群动作的 `Op` 合法、`Target` 非空；
 - `mute` 的 `Duration > 0`；`set_card` 的 `Card` 非空；
 - （v2）`at` 段的 `Target` 为 5-12 位纯数字；
-- （v2）计划的 `Op` 合法、`ID` 非空且字符合法、`create` 的 `FireAt > 0`。
+- （v2）计划的 `Op` 合法、`ID` 非空且字符合法、`create` 的 `FireAt > 0`；
+- （v3）`markdown` 段必须带 `Markdown` 载荷；`Content` 与 `TemplateID`（`TrimSpace` 后）互斥二选一；`Content` 模式下禁止传 `Params`；`TemplateID` 模式下每项 `Param` 的 `Key` 与 `Values` 元素均非空；
+- （v3）`Keyboard` 非空时，`TemplateID` 与 `Rows` 互斥二选一；`Rows` 满足 1–5 行且每行 1–5 个按钮；每个按钮 `Label` 与 `Action.Data` 非空、`Style` / `Action.Type` 枚举合法、`KeyboardActionLink` 的 `Data` 必须为 `http://` 或 `https://` 链接；
+- （v3）`Permission` 非空时，`Type` 为 0–3 合法枚举；`Type=0` 仅允许填写非空 `SpecifyUserIDs`，`Type=3` 仅允许填写非空 `SpecifyRoleIDs`，`Type=1/2` 不允许填写任何 `Specify*IDs`。
 
-宿主按协议版本兜底时使用 `ValidateForProto(res, proto)`：`proto < ProtoV2` 时额外拒绝 at 段与 `Schedules`。
+宿主按协议版本兜底时使用 `ValidateForProto(res, proto)`：`proto < ProtoV2` 时额外拒绝 at 段与 `Schedules`，`proto < ProtoV3` 时额外拒绝 markdown 段。
 
 ---
 
@@ -465,6 +560,6 @@ func TestHelperProcess(t *testing.T) {
 ## 8. 约定与约束
 
 - **多回复**：`PluginResult.Reply` 是**单条回复**（多段混排）。宿主若需要发送多条独立消息，由宿主把多个 `Reply` 分别发送，或由宿主在 sender 层面扩展。
-- **协议版本**：`PluginRequest.Proto` 当前为 `2`（`ProtoCurrent`）。新增字段均为追加，gob 按字段名编解码，新旧两端混跑时多出的字段被忽略；插件按 `Proto` 降级即可兼容旧宿主。
+- **协议版本**：`PluginRequest.Proto` 当前为 `3`（`ProtoCurrent`）。新增字段均为追加，gob 按字段名编解码，新旧两端混跑时多出的字段被忽略；插件按 `Proto` 降级即可兼容旧宿主。
 - **最小依赖**：第三方插件只需依赖本 module（`plugin` 包），无需 `import` 宿主 internal 包。协议类型经 gob 序列化，类型名 = 包路径 + 类型名，因此**宿主与插件必须引用同一 module 路径**（宿主内 `replace` 到本地目录即可）。
 - **超时**：单次调用默认超时 `30s`（`csstats` 类插件需要真实 HTTP 查询 + LLM 点评）。宿主 B-019 的 per-plugin 超时策略后置。调用方传入的 ctx 更紧则优先。
